@@ -1,8 +1,8 @@
 // ═══════════════════════════════════════════════════════════════════════════════
-// dynamic_cvrp_cuda.cu — GPU-Accelerated Dynamic CVRP Batch Processing
+// d-cvrp.cu — GPU-Accelerated Dynamic CVRP Batch Processing
 //
 // Usage:
-//   dynamic_cvrp_cuda [-v] [-t] <in.vrp> <in.sol> <out.sol> <out.vrp> <events.txt>
+//   d-cvrp [-v] [-t] <in.vrp> <in.sol> <out.sol> <out.vrp> <events.txt>
 //
 // The events.txt file should contain lines like:
 //   ADD 150.5 100.2 5.0
@@ -17,6 +17,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
+#include <iomanip>
 #include <numeric>
 #include <random>
 #include <set>
@@ -24,8 +25,6 @@
 #include <string>
 #include <utility>
 #include <vector>
-
-// ─── CUDA & Thrust ───────────────────────────────────────────────────────────
 #include <cuda_runtime.h>
 #include <thrust/device_vector.h>
 #include <thrust/extrema.h>
@@ -43,6 +42,14 @@
 static constexpr double MY_EPSILON  = 0.00001;
 static constexpr double PI_VAL      = 3.14159265359;
 static constexpr int    NB_GRANULAR = 20;  
+
+struct MoveMetrics {
+    std::string name;
+    long long attempts = 0;
+    long long successes = 0;
+    double time_spent_ms = 0.0;
+    double cost_yield = 0.0;
+};
 
 struct CircleSector {
     int start = 0, end = 0;
@@ -69,12 +76,14 @@ struct Node {
     double cumulatedLoad = 0.0; double cumulatedTime = 0.0;
     double cumulatedReversalDistance = 0.0; double deltaRemoval = 0.0;     
 };
-
 struct Route {
     int cour = 0; int nbCustomers = 0; int whenLastModified = 0; int whenLastTestedSWAPStar = -1;
     Node* depot = nullptr; double duration = 0.0; double load = 0.0;
     double reversalDistance = 0.0; double penalty = 0.0;
     double polarAngleBarycenter = 0.0; CircleSector sector;
+    
+    // NEW: Dirty flag for Lazy Matrix Evaluation
+    bool isDirty = true; 
 };
 
 struct ThreeBestInsert {
@@ -108,7 +117,7 @@ protected:
     std::vector<Client> cli; std::vector<float> coordX; std::vector<float> coordY; std::vector<std::vector<int>> correlated;
     inline float d(int i, int j) const { float dx = coordX[i]-coordX[j]; float dy = coordY[i]-coordY[j]; return roundf(sqrtf(dx*dx+dy*dy)); }
     std::string vrpName = "", vrpComment = "", vrpType = "CVRP", edgeWeightType = "EUC_2D";
-    std::vector<std::vector<int>> solRoutes; int solCost = 0;
+    std::vector<std::vector<int>> solRoutes; long long solCost = 0;
     double penCapLS = 1.0, penDurLS = 0.0;
     std::vector<Node> nodesCli, lsDepots, lsDepotsEnd; std::vector<Route> lsRoutes;
     std::set<int> emptyRoutes; std::vector<ThreeBestInsert> cacheUintoV, cacheVintoU;
@@ -117,6 +126,8 @@ protected:
     Route *routeU=nullptr, *routeV=nullptr;
     int nUPrev=0, nU=0, nX=0, nXNext=0, nVPrev=0, nV=0, nY=0, nYNext=0;
     double ldU=0, ldX=0, ldV=0, ldY=0, svU=0, svX=0, svV=0, svY=0; bool intraRoute = false;
+
+    std::vector<MoveMetrics> metrics;
 
     void parseVRP(const std::string& path);
     void parseSolution(const std::string& path);
@@ -138,7 +149,7 @@ protected:
     void preprocessInsertions(Route* R1, Route* R2, std::vector<ThreeBestInsert>& insCache);
 
     void runVND();
-    struct SolOutput { std::vector<std::vector<int>> routes; int totalDist=0; bool feasible=true; double capExcess=0.0; };
+    struct SolOutput { std::vector<std::vector<int>> routes; long long totalDist=0; bool feasible=true; double capExcess=0.0; };
     SolOutput exportSolution(); void writeSolution(const std::string& path, const SolOutput& s); void writeVRP(const std::string& path, const std::string& opDesc);
     void printAndVerify(const SolOutput& sol);
 };
@@ -246,7 +257,7 @@ __global__ void computeCorrelatedCostsKernel(
     float yi = d_coordY[i];
 
     float topDist[NB_GRANULAR];
-    int   topIdx [NB_GRANULAR];
+    int topIdx[NB_GRANULAR];
     for (int k = 0; k < nbGran; k++) { topDist[k] = 1.0e30f; topIdx[k]  = -1; }
     int maxPos = 0;  
 
@@ -282,8 +293,6 @@ __global__ void computeRowMaxDistKernel(
 }
 
 void CVRPEngine::computeCorrelated() {
-    auto tStart = std::chrono::high_resolution_clock::now();
-    
     int nbGran = std::min(NB_GRANULAR, nbClients - 1);
     int N      = nbClients + 1;   
     if (nbGran <= 0 || nbClients <= 1) {
@@ -346,11 +355,6 @@ void CVRPEngine::computeCorrelated() {
     for (int i = 1; i <= nbClients; i++) correlated[i].assign(sets[i].begin(), sets[i].end());
     penCapLS = std::max(0.1, std::min(1000.0, maxDist / maxDemand));
     penDurLS = 0.0; 
-    
-    if (timecheck) {
-        auto tEnd = std::chrono::high_resolution_clock::now();
-        std::cerr << "[time] computeCorrelated took " << std::chrono::duration<double, std::milli>(tEnd - tStart).count() << " ms\n";
-    }
 }
 
 void CVRPEngine::allocateLS(int numRouteSlots) {
@@ -402,6 +406,9 @@ void CVRPEngine::updateRouteData(Route* myRoute) {
         myRoute->polarAngleBarycenter = std::atan2(cumY / myRoute->nbCustomers - coordY[0], cumX / myRoute->nbCustomers - coordX[0]);
         emptyRoutes.erase(myRoute->cour);
     }
+    
+    // NEW: Mark route as dirty whenever its structural layout changes
+    myRoute->isDirty = true;
 }
 
 void CVRPEngine::insertNodeLS(Node* U, Node* V) {
@@ -713,12 +720,22 @@ bool CVRPEngine::move9() {
 // ══════════════════════════════════════════════════════════════════════════════
 
 void CVRPEngine::preprocessInsertions(Route* R1, Route* R2, std::vector<ThreeBestInsert>& insCache) {
+    // Dynamic spatial threshold: 4x average edge length of Route R2
+    double maxInsertDist = (R2->nbCustomers > 0) ? (R2->duration / R2->nbCustomers) * 2 : 1e30;
+
     for (Node* U = R1->depot->next; !U->isDepot; U = U->next) {
         U->deltaRemoval = d(U->prev->cour, U->next->cour) - d(U->prev->cour, U->cour) - d(U->cour, U->next->cour);
         insCache[U->cour].reset();
+        
+        // Always retain depot as a baseline fallback
         insCache[U->cour].bestCost[0] = d(0, U->cour) + d(U->cour, R2->depot->next->cour) - d(0, R2->depot->next->cour);
         insCache[U->cour].bestLocation[0] = R2->depot;
+
         for (Node* V = R2->depot->next; !V->isDepot; V = V->next) {
+            
+            // SPATIAL PRUNING: Skip nodes that are too far apart
+            if (d(U->cour, V->cour) > maxInsertDist) continue;
+
             float dc = d(V->cour, U->cour) + d(U->cour, V->next->cour) - d(V->cour, V->next->cour);
             insCache[U->cour].compareAndAdd(dc, V);
         }
@@ -758,13 +775,22 @@ bool CVRPEngine::doSwapStar() {
     preprocessInsertions(routeU, routeV, cacheUintoV);
     preprocessInsertions(routeV, routeU, cacheVintoU);
 
+    // Dynamic distance threshold for Route V's nodes
+    double thresholdV = (routeV->nbCustomers > 0) ? (routeV->duration / routeV->nbCustomers) * 2 : 1e30;
+
     for (nodeU = routeU->depot->next; !nodeU->isDepot; nodeU = nodeU->next) {
         for (nodeV = routeV->depot->next; !nodeV->isDepot; nodeV = nodeV->next) {
+            
+            // SPATIAL PRUNING: Skip evaluation if U and V are too far apart
+            if (d(nodeU->cour, nodeV->cour) > thresholdV) continue;
+
             double newLoadU = routeU->load + cli[nodeV->cour].demand - cli[nodeU->cour].demand;
             double newLoadV = routeV->load + cli[nodeU->cour].demand - cli[nodeV->cour].demand;
             if (exceedsCap(newLoadU) || exceedsCap(newLoadV)) continue;
+            
             double dpU = penExLoad(newLoadU) - routeU->penalty;
             double dpV = penExLoad(newLoadV) - routeV->penalty;
+            
             if (dpU + nodeU->deltaRemoval + dpV + nodeV->deltaRemoval <= 0) {
                 SwapStarElement el;
                 el.U = nodeU;  el.V = nodeV;
@@ -776,11 +802,19 @@ bool CVRPEngine::doSwapStar() {
                             + penExDur(routeU->duration + nodeU->deltaRemoval + extraU + cli[nodeV->cour].serviceDuration - cli[nodeU->cour].serviceDuration)
                             + penExDur(routeV->duration + nodeV->deltaRemoval + extraV - cli[nodeV->cour].serviceDuration + cli[nodeU->cour].serviceDuration);
 
-                if (el.moveCost < best.moveCost) best = el;
+                if (el.moveCost < best.moveCost) {
+                    best = el;
+                    
+                    // 🚀 EARLY EXIT (Greedy Break): If we find a strongly profitable move, execute immediately
+                    if (best.moveCost < -5.0) {
+                        goto APPLY_SWAP_STAR;
+                    }
+                }
             }
         }
     }
 
+    // Single node transfer loops (U to V's route only, or V to U's route only)
     for (nodeU = routeU->depot->next; !nodeU->isDepot; nodeU = nodeU->next) {
         if (exceedsCap(routeV->load + cli[nodeU->cour].demand)) continue;
         SwapStarElement el;
@@ -793,7 +827,10 @@ bool CVRPEngine::doSwapStar() {
             + penExLoad(routeV->load + cli[nodeU->cour].demand) - routeV->penalty
             + penExDur(routeU->duration + ddU - cli[nodeU->cour].serviceDuration)
             + penExDur(routeV->duration + ddV + cli[nodeU->cour].serviceDuration);
-        if (el.moveCost < best.moveCost) best = el;
+        if (el.moveCost < best.moveCost) {
+            best = el;
+            if (best.moveCost < -5.0) goto APPLY_SWAP_STAR;
+        }
     }
 
     for (nodeV = routeV->depot->next; !nodeV->isDepot; nodeV = nodeV->next) {
@@ -808,8 +845,13 @@ bool CVRPEngine::doSwapStar() {
             + penExLoad(routeV->load - cli[nodeV->cour].demand) - routeV->penalty
             + penExDur(routeU->duration + ddU + cli[nodeV->cour].serviceDuration)
             + penExDur(routeV->duration + ddV - cli[nodeV->cour].serviceDuration);
-        if (el.moveCost < best.moveCost) best = el;
+        if (el.moveCost < best.moveCost) {
+            best = el;
+            if (best.moveCost < -5.0) goto APPLY_SWAP_STAR;
+        }
     }
+
+APPLY_SWAP_STAR:
 
     if (best.moveCost > -MY_EPSILON) return false;
 
@@ -823,73 +865,164 @@ bool CVRPEngine::doSwapStar() {
 }
 
 // ══════════════════════════════════════════════════════════════════════════════
-//  The Main VND Loop
+//  The Profiling VND Loop
 // ══════════════════════════════════════════════════════════════════════════════
 
 void CVRPEngine::runVND() {
-    auto tStart = std::chrono::high_resolution_clock::now();
-    
     std::vector<int> orderNodes(nbClients); std::iota(orderNodes.begin(), orderNodes.end(), 1); 
     std::vector<int> orderRoutes(nbVehicles); std::iota(orderRoutes.begin(), orderRoutes.end(), 0);
     std::shuffle(orderNodes.begin(), orderNodes.end(), rng); std::shuffle(orderRoutes.begin(), orderRoutes.end(), rng);
     for (int i = 1; i <= nbClients; i++) if (rng() % NB_GRANULAR == 0) std::shuffle(correlated[i].begin(), correlated[i].end(), rng);
     
+    // Initialize Metrics
+    metrics.resize(11);
+    metrics[0].name = "SWAP*";
+    for(int i=1; i<=9; i++) metrics[i].name = "Move " + std::to_string(i);
+    metrics[10].name = "setVars U/V";
+
+    // ─── PROFILING LAMBDA (Records cost and time delta precisely) ────────────
+    auto profileMove = [&](int mIdx, auto moveFunc) {
+        metrics[mIdx].attempts++;
+        auto tStart = std::chrono::high_resolution_clock::now();
+        
+        // Cost before move (Distance + Penalty)
+        double costBefore = routeU->duration + routeU->penalty;
+        if (routeV && routeU != routeV) costBefore += (routeV->duration + routeV->penalty);
+
+        bool success = moveFunc();
+
+        auto tEnd = std::chrono::high_resolution_clock::now();
+        metrics[mIdx].time_spent_ms += std::chrono::duration<double, std::milli>(tEnd - tStart).count();
+
+        if (success) {
+            metrics[mIdx].successes++;
+            double costAfter = routeU->duration + routeU->penalty;
+            if (routeV && routeU != routeV) costAfter += (routeV->duration + routeV->penalty);
+            metrics[mIdx].cost_yield += (costBefore - costAfter);
+        }
+        return success;
+    };
+    // ─────────────────────────────────────────────────────────────────────────
+
     searchCompleted = false; int totalMovesBefore = nbMoves;
+    int totalLoops = 0; // Track iterations to local minimum
+
+    // NEW: Initialize the Overlap Matrix and Lazy Updater Lambda
+    std::vector<std::vector<bool>> overlapMatrix(nbVehicles, std::vector<bool>(nbVehicles, false));
+    
+    auto refreshDirtyRouteInMatrix = [&](int rIdx) {
+        if (!lsRoutes[rIdx].isDirty) return;
+        for (int other = 0; other < nbVehicles; other++) {
+            if (rIdx == other) continue;
+            bool overlaps = CircleSector::overlap(lsRoutes[rIdx].sector, lsRoutes[other].sector);
+            overlapMatrix[rIdx][other] = overlaps;
+            overlapMatrix[other][rIdx] = overlaps; // Mirror for O(1) lookups
+        }
+        lsRoutes[rIdx].isDirty = false;
+    };
 
     for (int loopID = 0; !searchCompleted; loopID++) {
         if (loopID > 1) searchCompleted = true;
+        totalLoops++;
 
         for (int posU = 0; posU < nbClients; posU++) {
             nodeU = &nodesCli[orderNodes[posU]]; int lastTest = nodeU->whenLastTestedRI; nodeU->whenLastTestedRI = nbMoves;
             for (int posV = 0; posV < static_cast<int>(correlated[nodeU->cour].size()); posV++) {
                 nodeV = &nodesCli[correlated[nodeU->cour][posV]];
                 if (loopID == 0 || std::max(nodeU->route->whenLastModified, nodeV->route->whenLastModified) > lastTest) {
-                    setVarsU(); setVarsV();
+                    // --- PROFILE SETVARS ---
+                    metrics[10].attempts++;
+                    auto tStartVars = std::chrono::high_resolution_clock::now();
                     
-                    if (move1()) continue;
-                    if (move2()) continue;
-                    if (move3()) continue;
-                    if (nU <= nV && move4()) continue;
-                    if (move5()) continue;
-                    if (nU <= nV && move6()) continue;
-                    if (intraRoute && move7()) continue;
-                    if (!intraRoute && move8()) continue;
-                    if (!intraRoute && move9()) continue;
+                    setVarsU();
+                    setVarsV();
+                    
+                    auto tEndVars = std::chrono::high_resolution_clock::now();
+                    metrics[10].time_spent_ms += std::chrono::duration<double, std::milli>(tEndVars - tStartVars).count();
+                    
+                    // Profile Moves 1-9
+                    if (profileMove(1, [&](){ return move1(); })) continue;
+                    if (profileMove(2, [&](){ return move2(); })) continue;
+                    if (profileMove(3, [&](){ return move3(); })) continue;
+                    if (nU <= nV && profileMove(4, [&](){ return move4(); })) continue;
+                    if (profileMove(5, [&](){ return move5(); })) continue;
+                    if (nU <= nV && profileMove(6, [&](){ return move6(); })) continue;
+                    if (intraRoute && profileMove(7, [&](){ return move7(); })) continue;
+                    if (!intraRoute && profileMove(8, [&](){ return move8(); })) continue;
+                    if (!intraRoute && profileMove(9, [&](){ return move9(); })) continue;
 
                     if (nodeV->prev->isDepot) {
                         nodeV = nodeV->prev; setVarsV();
-                        if (move1()) continue;
-                        if (move2()) continue;
-                        if (move3()) continue;
-                        if (!intraRoute && move8()) continue;
-                        if (!intraRoute && move9()) continue;
+                        if (profileMove(1, [&](){ return move1(); })) continue;
+                        if (profileMove(2, [&](){ return move2(); })) continue;
+                        if (profileMove(3, [&](){ return move3(); })) continue;
+                        if (!intraRoute && profileMove(8, [&](){ return move8(); })) continue;
+                        if (!intraRoute && profileMove(9, [&](){ return move9(); })) continue;
                     }
                 }
             }
-            if (loopID > 0 && !emptyRoutes.empty()) {
-                nodeV = lsRoutes[*emptyRoutes.begin()].depot; setVarsU(); setVarsV();
-                if (move1()) continue; if (move2()) continue; if (move3()) continue; if (move9()) continue;
-            }
         }
+        
+        // NEW: Batch update dirty routes dynamically exactly before SWAP*
+        for (int r = 0; r < nbVehicles; r++) {
+            refreshDirtyRouteInMatrix(r);
+        }
+
         for (int rU = 0; rU < nbVehicles; rU++) {
             routeU = &lsRoutes[orderRoutes[rU]]; int lastSS = routeU->whenLastTestedSWAPStar; routeU->whenLastTestedSWAPStar = nbMoves;
             for (int rV = 0; rV < nbVehicles; rV++) {
                 routeV = &lsRoutes[orderRoutes[rV]];
                 if (routeU->nbCustomers > 0 && routeV->nbCustomers > 0 && routeU->cour < routeV->cour && (loopID == 0 || std::max(routeU->whenLastModified, routeV->whenLastModified) > lastSS)) {
-                    if (CircleSector::overlap(routeU->sector, routeV->sector)) {
-                         doSwapStar();
+                    
+                    // NEW: O(1) Matrix Lookup replaces CircleSector::overlap function
+                    if (overlapMatrix[routeU->cour][routeV->cour]) { 
+                        
+                        metrics[0].attempts++;
+                        auto tStart = std::chrono::high_resolution_clock::now();
+                        
+                        double costBefore = routeU->duration + routeU->penalty + routeV->duration + routeV->penalty;
+                        bool success = doSwapStar();
+                        
+                        if (success) {
+                            metrics[0].successes++;
+                            double costAfter = routeU->duration + routeU->penalty + routeV->duration + routeV->penalty;
+                            metrics[0].cost_yield += (costBefore - costAfter);
+                            
+                            // NEW: Immediately correct matrix footprints since SWAP* modified these exact two routes mid-loop
+                            refreshDirtyRouteInMatrix(routeU->cour);
+                            refreshDirtyRouteInMatrix(routeV->cour);
+                        }
+                        
+                        auto tEnd = std::chrono::high_resolution_clock::now();
+                        metrics[0].time_spent_ms += std::chrono::duration<double, std::milli>(tEnd - tStart).count();
                     }
                 }
             }
         }
     }
     
-    if (verbose) std::cerr << "[vnd]   Applied " << (nbMoves - totalMovesBefore) << " improving moves\n";
-    
-    if (timecheck) {
-        auto tEnd = std::chrono::high_resolution_clock::now();
-        std::cerr << "[time] runVND took " << std::chrono::duration<double, std::milli>(tEnd - tStart).count() << " ms\n";
+    // ─── Print Performance Metrics Table ─────────────────────────────────────
+    std::cout << "\n========================================================================\n";
+    std::cout << "                        VND OPERATOR PROFILING                          \n";
+    std::cout << "========================================================================\n";
+    std::cout << std::left << std::setw(12) << "Operator" 
+              << std::right << std::setw(12) << "Attempts"
+              << std::setw(12) << "Successes" 
+              << std::setw(15) << "Yield (Dist)" 
+              << std::setw(15) << "Time (ms)" << "\n";
+    std::cout << "------------------------------------------------------------------------\n";
+    for(int i=0; i<=10; i++) {
+        std::cout << std::left << std::setw(12) << metrics[i].name 
+                  << std::right << std::setw(12) << metrics[i].attempts 
+                  << std::setw(12) << metrics[i].successes 
+                  << std::setw(15) << std::fixed << std::setprecision(2) << metrics[i].cost_yield
+                  << std::setw(15) << std::fixed << std::setprecision(2) << metrics[i].time_spent_ms << "\n";
     }
+    std::cout << "------------------------------------------------------------------------\n";
+    std::cout << "VND Iterations to Local Minimum: " << totalLoops << "\n";
+    std::cout << "Total Improving Moves Applied:   " << (nbMoves - totalMovesBefore) << "\n";
+    std::cout << "========================================================================\n\n";
+    // ─────────────────────────────────────────────────────────────────────────
 }
 
 CVRPEngine::SolOutput CVRPEngine::exportSolution() {
@@ -908,7 +1041,7 @@ CVRPEngine::SolOutput CVRPEngine::exportSolution() {
             sol.routes.push_back(std::move(route));
         }
     }
-    sol.totalDist = static_cast<int>(std::round(totalDist)); sol.capExcess = totalCapEx; sol.feasible = (totalCapEx < MY_EPSILON);
+    sol.totalDist = static_cast<long long>(std::round(totalDist)); sol.capExcess = totalCapEx; sol.feasible = (totalCapEx < MY_EPSILON);
     return sol;
 }
 
@@ -993,11 +1126,13 @@ void BatchEngine::loadSolutionWithSpares() {
     emptyRoutes.clear();
     nbMoves = 0;
     
-    // Wire existing routes
-    for (int r = 0; r < static_cast<int>(solRoutes.size()); r++) {
+    // 1. Wire EVERY allocated route as a valid empty loop first to prevent pointer crashes
+    for (int r = 0; r < nbVehicles; r++) {
         Node* dep = &lsDepots[r]; Node* depEnd = &lsDepotsEnd[r];
         dep->prev = depEnd; depEnd->next = dep;
-        if (!solRoutes[r].empty()) {
+        
+        // If it's an existing route from the solution file, populate it
+        if (r < static_cast<int>(solRoutes.size()) && !solRoutes[r].empty()) {
             Node* cur = &nodesCli[solRoutes[r][0]];
             cur->route = &lsRoutes[r]; cur->prev = dep; dep->next = cur;
             for (int i = 1; i < static_cast<int>(solRoutes[r].size()); i++) {
@@ -1007,26 +1142,53 @@ void BatchEngine::loadSolutionWithSpares() {
             }
             cur->next = depEnd; depEnd->prev = cur;
         } else {
-            dep->next = depEnd; depEnd->prev = dep;
+            dep->next = depEnd; depEnd->prev = dep; 
         }
         updateRouteData(&lsRoutes[r]);
         lsRoutes[r].whenLastTestedSWAPStar = -1;
     }
 
-    // Wire new spare routes for added nodes
-    int spareR = static_cast<int>(solRoutes.size());
+// 2. STRICT NEW-ROUTE PACKING LOGIC
+    // --- SPATIAL SORTING ---
+    std::sort(newNodeIdxs.begin(), newNodeIdxs.end(), [this](int a, int b) {
+        return cli[a].polarAngle < cli[b].polarAngle;
+    });
+    // -----------------------
+
+    // Start packing at the first available empty route (after existing solRoutes)
+    int currentNewRoute = static_cast<int>(solRoutes.size());
+
     for (int newIdx : newNodeIdxs) {
-        Node* dep = &lsDepots[spareR]; Node* depEnd = &lsDepotsEnd[spareR];
         Node* nn = &nodesCli[newIdx];
-        nn->route = &lsRoutes[spareR]; nn->prev = dep; dep->next = nn; nn->next = depEnd; depEnd->prev = nn;
-        updateRouteData(&lsRoutes[spareR]);
-        lsRoutes[spareR].whenLastTestedSWAPStar = -1;
-        spareR++;
+        double dem = cli[newIdx].demand;
+        
+        // If the current new route is full, seal it and open the next empty truck
+        if (lsRoutes[currentNewRoute].load + dem > vehicleCap + MY_EPSILON) {
+            currentNewRoute++;
+            // Safety check to ensure we don't exceed allocated routes
+            if (currentNewRoute >= nbVehicles) {
+                std::cerr << "CRITICAL ERROR: Exceeded allocated vehicles during strict packing.\n";
+                std::exit(EXIT_FAILURE);
+            }
+        }
+        
+        Node* depEnd = &lsDepotsEnd[currentNewRoute]; 
+        Node* lastNode = depEnd->prev;
+        
+        // Insert the node at the end of the current new route
+        lastNode->next = nn; 
+        nn->prev = lastNode;
+        nn->next = depEnd; 
+        depEnd->prev = nn;
+        nn->route = &lsRoutes[currentNewRoute];
+        
+        updateRouteData(&lsRoutes[currentNewRoute]);
+        lsRoutes[currentNewRoute].whenLastTestedSWAPStar = -1;
     }
 
     // Init tracking
     for (int i = 1; i <= nbClients; i++) nodesCli[i].whenLastTestedRI = -1;
-}
+} // <--- MAKE SURE THIS BRACE IS INCLUDED!
 
 void BatchEngine::run(const std::string& vrpFile,
                       const std::string& solFile,
@@ -1034,10 +1196,12 @@ void BatchEngine::run(const std::string& vrpFile,
                       const std::string& outVrpFile,
                       const std::string& batchEventsFile) {
     
-    auto tGlobalStart = std::chrono::high_resolution_clock::now();
+    auto t_start = std::chrono::high_resolution_clock::now();
     
     parseVRP(vrpFile);
     parseSolution(solFile);
+
+    auto t_parse = std::chrono::high_resolution_clock::now();
 
     std::vector<int> delIds;
     std::vector<AddEvent> addEvents;
@@ -1069,21 +1233,44 @@ void BatchEngine::run(const std::string& vrpFile,
     newNodeIdxs.clear();
     for (const auto& ev : addEvents) addNewNode(ev.x, ev.y, ev.demand);
 
+    auto t_events = std::chrono::high_resolution_clock::now();
+
     computeCorrelated();
+    
+    auto t_corr = std::chrono::high_resolution_clock::now();
+    
     allocateLS(static_cast<int>(solRoutes.size()) + addEvents.size());
     loadSolutionWithSpares();
 
+    auto t_load = std::chrono::high_resolution_clock::now();
+
     if (verbose) std::cerr << "[vnd]   Starting Unified Batch Variable Neighbourhood Descent...\n";
     runVND();
+
+    auto t_vnd = std::chrono::high_resolution_clock::now();
 
     auto sol = exportSolution();
     printAndVerify(sol);
     writeSolution(outSolFile, sol);
     writeVRP(outVrpFile, "Batch updated (" + std::to_string(addEvents.size()) + " added, " + std::to_string(delIds.size()) + " removed)");
-    
-    if (timecheck) {
-        auto tGlobalEnd = std::chrono::high_resolution_clock::now();
-        std::cerr << "[time] TOTAL EXECUTION TIME: " << std::chrono::duration<double, std::milli>(tGlobalEnd - tGlobalStart).count() << " ms\n";
+
+    auto t_end = std::chrono::high_resolution_clock::now();
+
+    if (timecheck || verbose) {
+        std::cerr << "\n========================================================================\n";
+        std::cerr << "                      EXECUTION TIME BREAKDOWN                          \n";
+        std::cerr << "========================================================================\n";
+        std::cerr << std::left << std::setw(30) << "Step" << "Time (ms)\n";
+        std::cerr << "------------------------------------------------------------------------\n";
+        std::cerr << std::left << std::setw(30) << "File Parsing:" << std::chrono::duration<double, std::milli>(t_parse - t_start).count() << "\n";
+        std::cerr << std::left << std::setw(30) << "Event Processing (Del/Add):" << std::chrono::duration<double, std::milli>(t_events - t_parse).count() << "\n";
+        std::cerr << std::left << std::setw(30) << "Correlated Distances (GPU):" << std::chrono::duration<double, std::milli>(t_corr - t_events).count() << "\n";
+        std::cerr << std::left << std::setw(30) << "Solution Loading & Packing:" << std::chrono::duration<double, std::milli>(t_load - t_corr).count() << "\n";
+        std::cerr << std::left << std::setw(30) << "runVND Execution:" << std::chrono::duration<double, std::milli>(t_vnd - t_load).count() << "\n";
+        std::cerr << std::left << std::setw(30) << "Export & Write to Disk:" << std::chrono::duration<double, std::milli>(t_end - t_vnd).count() << "\n";
+        std::cerr << "------------------------------------------------------------------------\n";
+        std::cerr << std::left << std::setw(30) << "TOTAL PIPELINE TIME:" << std::chrono::duration<double, std::milli>(t_end - t_start).count() << "\n";
+        std::cerr << "========================================================================\n\n";
     }
 }
 
@@ -1092,7 +1279,7 @@ void BatchEngine::run(const std::string& vrpFile,
 // ══════════════════════════════════════════════════════════════════════════════
 static void printUsage() {
     std::cerr << "Usage:\n"
-              << "  dynamic_cvrp [-v] [-t] <in.vrp> <in.sol> <out.sol> <out.vrp> <events.txt>\n"
+              << "  dynamic_cvrp_profiler [-v] [-t] <in.vrp> <in.sol> <out.sol> <out.vrp> <events.txt>\n"
               << "\n"
               << "  The events.txt file should contain lines like:\n"
               << "    ADD 150.5 100.2 5.0\n"
@@ -1100,6 +1287,7 @@ static void printUsage() {
 }
 
 int main(int argc, char* argv[]) {
+    auto start_time = std::chrono::high_resolution_clock::now();
     bool verbose = false;
     bool timecheck = false;
     std::vector<std::string> args;
@@ -1126,6 +1314,12 @@ int main(int argc, char* argv[]) {
     }
     catch (const std::string& e) { std::cerr << "ERROR: " << e << "\n"; return 1; }
     catch (const std::exception& e) { std::cerr << "ERROR: " << e.what() << "\n"; return 1; }
+
+    auto end_time = std::chrono::high_resolution_clock::now();
+    std::chrono::duration<double> diff = end_time - start_time;
+    if (verbose) {
+        std::cerr << "[time]  Total time: " << diff.count() << " seconds\n";
+    }
 
     return 0;
 }
